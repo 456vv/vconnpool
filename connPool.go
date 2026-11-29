@@ -417,7 +417,22 @@ func (p *pools) idleCountLocked() int { return len(p.idle) - p.head }
 // emptyLocked 调用方必须持有 ps.mu。
 // 用 == 0 而不是 <= 0：负数说明记账已经偏了，桶上可能还有在用连接，不能摘。
 func (p *pools) emptyLocked() bool {
-	return p.connTotalCount.Load() == 0 && p.idleCountLocked() == 0 && len(p.wait) == 0
+	return p.connTotalCount.Load() <= 0 && p.idleCountLocked() == 0 && len(p.wait) == 0
+}
+
+// connTotalCountClamp —— 桶计数的唯一写入口
+// 不获取任何锁（可在持 p.mu 的调用方内安全使用），只做夹底 CAS，不发通知。
+func (p *pools) connTotalCountClamp(n int64) {
+	if n == 0 {
+		return
+	}
+	for {
+		cur := p.connTotalCount.Load()
+		next := max(cur+n, 0)
+		if p.connTotalCount.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 func (p *pools) pushLocked(ic *idleConn) {
@@ -517,7 +532,7 @@ func (p *pools) wakeAllLocked(abort bool) {
 }
 
 func (p *pools) connTotalCountAdd(n int64) {
-	p.connTotalCount.Add(n)
+	p.connTotalCountClamp(n)
 	p.mu.Lock()
 	p.notifyAllLocked()
 	p.mu.Unlock()
@@ -616,9 +631,7 @@ func (p *pools) put(conn net.Conn, pending []byte, timeout time.Duration, bs int
 
 	p.pushLocked(ic)
 	p.present[conn] = struct{}{}
-	if countDelta != 0 {
-		p.connTotalCount.Add(countDelta)
-	}
+	p.connTotalCountClamp(countDelta)
 	p.notifyAllLocked()
 	return nil
 }
@@ -786,7 +799,7 @@ func (p *pools) clean() {
 	p.minExpire.Store(0)
 	p.cleanSeq++
 	n := int64(len(idle))
-	p.connTotalCount.Add(-n)
+	p.connTotalCountClamp(-n)
 	p.wakeAllLocked(p.cp.closed.Load())
 	p.mu.Unlock()
 
@@ -1211,6 +1224,11 @@ const (
 	WaitErrOther                      // 参数非法，或超过 MaxConn/IdleConn 硬上限
 )
 
+// waitUndecided 表示「条件尚未满足，且在当前配置下仍可能被满足」。
+// 取 -1 与 WaitSatisfied(0) 显式区分，避免调用方在 done==false 时把 0 误读成「已满足」。
+// 该值不会经任何返回通道逸出：falseChan 只在 done==true 时使用。
+const waitUndecided WaitStatus = -1
+
 func (s WaitStatus) String() string {
 	switch s {
 	case WaitSatisfied:
@@ -1221,6 +1239,8 @@ func (s WaitStatus) String() string {
 		return "wait: pool closed"
 	case WaitErrOther:
 		return "wait: condition can never be satisfied"
+	case waitUndecided:
+		return "wait: undecided"
 	}
 	return "wait: unknown"
 }
@@ -1283,9 +1303,6 @@ func condMet(kind uint8, l, idle, num int) bool {
 // 优先级：未知 kind / Leq 的 l < 0 > 此刻谓词为真 > 硬上限下已不可能 > 继续等。
 // 池关闭和 ctx 取消不是快照属性，由调用方先处理。
 func evalWait(kind uint8, l, idle, num int, lim waitLimits) (st WaitStatus, done bool) {
-	if l < 0 {
-		return WaitErrOther, true
-	}
 	switch kind {
 	case waitIdleGeq, waitIdleLeq, waitNumGeq, waitNumLeq:
 	default:
@@ -1294,12 +1311,14 @@ func evalWait(kind uint8, l, idle, num int, lim waitLimits) (st WaitStatus, done
 	if num < 0 {
 		num = 0 // 与 NumConn 一致：漂移的负数不当成「还有连接」
 	}
+	if (kind == waitIdleLeq || kind == waitNumLeq) && l < 0 {
+		return WaitErrOther, true
+	}
 	if condMet(kind, l, idle, num) {
 		return WaitSatisfied, true
 	}
 	switch kind {
 	case waitIdleGeq:
-		// 空闲数不会超过总连接数，所以 MaxConn 也是 IdleGeq 的硬上限。
 		if (lim.idleConn > 0 && l > lim.idleConn) || (lim.maxConn > 0 && l > lim.maxConn) {
 			return WaitErrOther, true
 		}
@@ -1308,7 +1327,7 @@ func evalWait(kind uint8, l, idle, num int, lim waitLimits) (st WaitStatus, done
 			return WaitErrOther, true
 		}
 	}
-	return 0, false
+	return waitUndecided, false
 }
 
 func (p *pools) evalLocked(k waitKey) (WaitStatus, bool) {

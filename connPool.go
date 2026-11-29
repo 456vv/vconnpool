@@ -19,7 +19,7 @@ var (
 	ErrConnNotAvailable = errors.New("vconnpool: no available connection in the pool")
 	ErrConnPoolMax      = errors.New("vconnpool: the number of connections has reached the maximum limit")
 	ErrConnIdleMax      = errors.New("vconnpool: the number of idle connections has reached the maximum")
-	ErrConnExists       = errors.New("vconnpool: the connection already exists in the idle pool")
+	errConnExists       = errors.New("vconnpool: the connection already exists in the idle pool")
 )
 
 type Dialer interface {
@@ -127,7 +127,7 @@ func (t *connSingle) Write(b []byte) (int, error) {
 	n, err := vc.Write(b)
 	if err != nil {
 		t.errDiscard(err)
-		if t.state.Load() != stAlive {
+		if len(b) != n {
 			t.partialWrite.Store(true)
 		}
 	}
@@ -160,7 +160,7 @@ func (t *connSingle) close(res drainResult) error {
 		return nil // 已被其它路径收尾，避免空指针
 	}
 
-	if !t.discard.Load() {
+	if !t.discard.Load() && !t.partialWrite.Load() {
 		if err := vc.CheckReusable(); reusablePut(vc, err) {
 			raw, pending, err := vc.RawConnFull()
 			if err == nil && ps != nil {
@@ -176,7 +176,7 @@ func (t *connSingle) close(res drainResult) error {
 			}
 			cp.releaseCount(ps, 1)
 			cp.removeUsedConn(t)
-			if errors.Is(err, ErrConnExists) {
+			if errors.Is(err, errConnExists) {
 				return nil
 			}
 			if raw != nil {
@@ -562,7 +562,7 @@ func (p *pools) precheck(conn net.Conn) error {
 	}
 	if p.present != nil {
 		if _, ok := p.present[conn]; ok {
-			return ErrConnExists
+			return errConnExists
 		}
 	}
 	maxIdle := p.cp.conf().IdleConn
@@ -576,6 +576,9 @@ func (p *pools) put(conn net.Conn, pending []byte, timeout time.Duration, bs int
 	if conn == nil {
 		return errors.New("vconnpool: nil conn")
 	}
+	if timeout < 0 {
+		return errors.New("vconnpool: negative timeout")
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -587,7 +590,7 @@ func (p *pools) put(conn net.Conn, pending []byte, timeout time.Duration, bs int
 		p.present = make(map[net.Conn]struct{}, 8)
 	}
 	if _, ok := p.present[conn]; ok {
-		return ErrConnExists
+		return errConnExists
 	}
 	maxIdle := p.cp.conf().IdleConn
 	if maxIdle > 0 && p.idleCountLocked() >= maxIdle {
@@ -802,7 +805,8 @@ var defaultDialer = &net.Dialer{
 }
 
 type Pool struct {
-	cfg atomic.Pointer[Config]
+	cfg   atomic.Pointer[Config]
+	cfgMu sync.Mutex // 串行化配置的读-改-写
 
 	connNum atomic.Int64
 	conns   map[string]*pools
@@ -1179,7 +1183,14 @@ func (p *Pool) releaseCount(ps *pools, n int64) {
 	if n == 0 {
 		return
 	}
-	p.connNum.Add(-n)
+	for {
+		cur := p.connNum.Load()
+		next := max(cur-n, 0)
+		if p.connNum.CompareAndSwap(cur, next) {
+			break
+		}
+	}
+
 	if ps != nil {
 		ps.connTotalCountAdd(-n)
 	}
@@ -1657,6 +1668,9 @@ func (p *Pool) DialContext(ctx context.Context, network, address string) (Conn, 
 	if p.closed.Load() {
 		return nil, ErrConnPoolClosed
 	}
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
 
 	poolConn, exist := ctx.Value(PoolConnContextKey).(bool)
 	wantPool := !exist || poolConn
@@ -1853,6 +1867,14 @@ func (p *Pool) putFull(conn net.Conn, addr net.Addr, timeout time.Duration, bs i
 	}
 
 	if cs, ok := conn.(*connSingle); ok {
+		if cs.state.Load() != stAlive {
+			return net.ErrClosed
+		}
+		if cs.cp != p {
+			cs.Discard()
+			cs.Close()
+			return errors.New("vconnpool: conn does not belong to this pool")
+		}
 		if change {
 			cs.mu.Lock()
 			cs.putBS = bs
@@ -1864,7 +1886,7 @@ func (p *Pool) putFull(conn net.Conn, addr net.Addr, timeout time.Duration, bs i
 
 	if ps := p.getPoolAddr(addr); ps != nil {
 		switch err := ps.precheck(conn); {
-		case errors.Is(err, ErrConnExists):
+		case errors.Is(err, errConnExists):
 			return nil
 		case errors.Is(err, ErrConnPoolClosed):
 			conn.Close()
@@ -1891,7 +1913,7 @@ func (p *Pool) putFull(conn net.Conn, addr net.Addr, timeout time.Duration, bs i
 
 	if err = p.putIdle(addr, raw, pending, timeout, bs, 1); err != nil {
 		p.connNum.Add(-1)
-		if errors.Is(err, ErrConnExists) {
+		if errors.Is(err, errConnExists) {
 			return nil // 已在池中，fd 由池持有，不要关
 		}
 		raw.Close()
@@ -1959,13 +1981,6 @@ func (p *Pool) Close() error {
 	p.mu.Lock()
 	p.conns = nil
 	p.mu.Unlock()
-
-	for {
-		cur := p.connNum.Load()
-		if cur <= 0 || p.connNum.CompareAndSwap(cur, 0) {
-			break
-		}
-	}
 	return nil
 }
 

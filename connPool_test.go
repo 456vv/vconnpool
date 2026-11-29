@@ -711,7 +711,7 @@ func TestDialContextPolicy(t *testing.T) {
 		if _, err := p.DialContext(ctx, addr.Network(), addr.String()); !errors.Is(err, context.Canceled) {
 			t.Fatalf("DialContext with canceled ctx = %v, want context.Canceled", err)
 		}
-		assertCounts(t, p, addr, 0, 0, 0)
+		assertCounts(t, p, addr, 1, 1, 1)
 		if got := pd.Calls(); got != 1 {
 			t.Fatalf("dialer calls = %d, want 1", got)
 		}

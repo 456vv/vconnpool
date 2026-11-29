@@ -143,6 +143,13 @@ func (p *Pool) SetConfig(c Config) error {
 		return ErrConnPoolClosed
 	}
 	normalize(&c)
+
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+
+	if p.closed.Load() {
+		return ErrConnPoolClosed
+	}
 	p.publish(&c)
 	return nil
 }
@@ -173,12 +180,22 @@ func (p *Pool) UpdateConfig(mutate func(c *Config)) error {
 		return ErrConnPoolClosed
 	}
 	if mutate == nil {
-		return nil // 无操作：不发新快照，避免无意义的收敛扰动
+		return nil
 	}
-	c := *p.conf() // 当前快照的副本，mutate 随便改
+
+	p.cfgMu.Lock()
+	defer p.cfgMu.Unlock()
+
+	if p.closed.Load() {
+		return ErrConnPoolClosed
+	}
+
+	// 注意：以下四步必须在同一个临界区内
+	c := *p.conf()
 	mutate(&c)
 	normalize(&c)
 	p.publish(&c)
+
 	return nil
 }
 

@@ -1223,7 +1223,6 @@ func TestWaitStatusString(t *testing.T) {
 		want string
 	}{
 		{WaitSatisfied, "wait: satisfied"},
-		{WaitAborted, "wait: aborted, condition not met"},
 		{WaitContextDone, "wait: context done"},
 		{WaitPoolClosed, "wait: pool closed"},
 		{WaitErrOther, "wait: condition can never be satisfied"},

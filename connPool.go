@@ -1206,7 +1206,6 @@ type WaitStatus int8
 
 const (
 	WaitSatisfied   WaitStatus = iota // 判定瞬间谓词为真；动作前必须重读 NumConn/NumIdle
-	WaitAborted                       // 兼容保留；池不再发出
 	WaitContextDone                   // ctx 取消或超时
 	WaitPoolClosed                    // 池已关闭
 	WaitErrOther                      // 参数非法，或超过 MaxConn/IdleConn 硬上限
@@ -1216,8 +1215,6 @@ func (s WaitStatus) String() string {
 	switch s {
 	case WaitSatisfied:
 		return "wait: satisfied"
-	case WaitAborted:
-		return "wait: aborted, condition not met"
 	case WaitContextDone:
 		return "wait: context done"
 	case WaitPoolClosed:
@@ -1286,6 +1283,9 @@ func condMet(kind uint8, l, idle, num int) bool {
 // 优先级：未知 kind / Leq 的 l < 0 > 此刻谓词为真 > 硬上限下已不可能 > 继续等。
 // 池关闭和 ctx 取消不是快照属性，由调用方先处理。
 func evalWait(kind uint8, l, idle, num int, lim waitLimits) (st WaitStatus, done bool) {
+	if l < 0 {
+		return WaitErrOther, true
+	}
 	switch kind {
 	case waitIdleGeq, waitIdleLeq, waitNumGeq, waitNumLeq:
 	default:
@@ -1293,9 +1293,6 @@ func evalWait(kind uint8, l, idle, num int, lim waitLimits) (st WaitStatus, done
 	}
 	if num < 0 {
 		num = 0 // 与 NumConn 一致：漂移的负数不当成「还有连接」
-	}
-	if (kind == waitIdleLeq || kind == waitNumLeq) && l < 0 {
-		return WaitErrOther, true
 	}
 	if condMet(kind, l, idle, num) {
 		return WaitSatisfied, true
@@ -1444,30 +1441,24 @@ func falseChan(st WaitStatus) chan WaitStatus {
 	return ch
 }
 
-func (p *pools) waitCh(ctx context.Context, kind uint8, l int) <-chan WaitStatus {
+func (p *pools) waitCh(ctx context.Context, kind uint8, l int) (<-chan WaitStatus, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
-		return falseChan(WaitContextDone)
-	}
-
 	k := waitKey{kind: kind, l: l}
+
 	p.mu.Lock()
+	if p.cp.closed.Load() { // 统一优先级：closed > ctx > 参数 > 条件
+		p.mu.Unlock()
+		return falseChan(WaitPoolClosed), false
+	}
 	if ctx.Err() != nil {
 		p.mu.Unlock()
-		return falseChan(WaitContextDone)
-	}
-	if p.cp.closed.Load() {
-		p.mu.Unlock()
-		return falseChan(WaitPoolClosed)
+		return falseChan(WaitContextDone), false
 	}
 	if st, done := p.evalLocked(k); done {
-		if p.cp.closed.Load() {
-			st = WaitPoolClosed
-		}
 		p.mu.Unlock()
-		return falseChan(st)
+		return falseChan(st), false
 	}
 	w := &waiter{ch: make(chan WaitStatus, 1)}
 	if ctx.Done() != nil {
@@ -1479,51 +1470,36 @@ func (p *pools) waitCh(ctx context.Context, kind uint8, l int) <-chan WaitStatus
 	if w.stop != nil {
 		go p.watchWait(ctx, k, w)
 	}
-	return w.ch
+	return w.ch, true
 }
 
 func (p *Pool) waitCond(ctx context.Context, kind uint8, addr net.Addr, l int) <-chan WaitStatus {
 	if addr == nil {
 		return falseChan(WaitErrOther)
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return falseChan(WaitContextDone)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if p.closed.Load() {
-		return falseChan(WaitPoolClosed)
-	}
-
 	key := addrKey(addr.Network(), addr.String())
 
-	// waitCh 必须在持有 Pool.mu 期间调用。先解锁再登记的话，
-	// CloseIdleConnection 会把桶摘掉，等待挂到已脱离 map 的旧 *pools 上，永远等不到通知。
-	// 无桶时 RLock 已挡住 withBucket 的建桶写锁，idle=0、num=0 与「键不存在」是同一事实。
+	// 快路径：注册必须与 RLock 同一临界区，否则桶被摘除会丢唤醒
 	p.mu.RLock()
-	ps := p.conns[key]
-	closed := p.closed.Load()
-	if ps != nil && !closed {
-		ch := ps.waitCh(ctx, kind, l)
+	if ps := p.conns[key]; ps != nil && !p.closed.Load() {
+		ch, _ := ps.waitCh(ctx, kind, l)
 		p.mu.RUnlock()
 		return ch
 	}
-	if !closed {
-		if st, done := evalWait(kind, l, 0, 0, p.limits()); done {
-			p.mu.RUnlock()
-			if ctx != nil && ctx.Err() != nil {
-				return falseChan(WaitContextDone)
-			}
-			if p.closed.Load() {
-				return falseChan(WaitPoolClosed)
-			}
-			return falseChan(st)
-		}
-	}
 	p.mu.RUnlock()
-	if closed || p.closed.Load() {
-		return falseChan(WaitPoolClosed)
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return falseChan(WaitContextDone)
+
+	// 桶不存在：先在"零连接"下算一次，立即结论就别去建桶了
+	if st, done := evalWait(kind, l, 0, 0, p.limits()); done {
+		if p.closed.Load() {
+			return falseChan(WaitPoolClosed)
+		}
+		if ctx.Err() != nil {
+			return falseChan(WaitContextDone)
+		}
+		return falseChan(st)
 	}
 
 	p.ensureSweeper()
@@ -1533,27 +1509,21 @@ func (p *Pool) waitCond(ctx context.Context, kind uint8, addr net.Addr, l int) <
 	if p.closed.Load() {
 		return falseChan(WaitPoolClosed)
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return falseChan(WaitContextDone)
 	}
-	if ps = p.conns[key]; ps != nil {
-		ch := ps.waitCh(ctx, kind, l)
-		p.dropIfEmpty(key, ps)
-		return ch
-	}
-	if st, done := evalWait(kind, l, 0, 0, p.limits()); done {
-		if p.closed.Load() {
-			return falseChan(WaitPoolClosed)
+	ps := p.conns[key]
+	if ps == nil {
+		if p.conns == nil {
+			p.conns = make(map[string]*pools, 4)
 		}
-		return falseChan(st)
+		ps = p.newBucket(key)
+		p.conns[key] = ps
 	}
-	if p.conns == nil {
-		p.conns = make(map[string]*pools)
+	ch, registered := ps.waitCh(ctx, kind, l)
+	if !registered { // 立即结论才会留下空桶
+		p.dropIfEmpty(key, ps)
 	}
-	ps = p.newBucket(key)
-	p.conns[key] = ps
-	ch := ps.waitCh(ctx, kind, l)
-	p.dropIfEmpty(key, ps) // 没登记上就当场摘掉，不等 sweeper
 	return ch
 }
 

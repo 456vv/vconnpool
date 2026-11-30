@@ -130,7 +130,8 @@ func (t *connSingle) Write(b []byte) (int, error) {
 	}
 	if n > 0 && n < len(b) { // 真的写出半截：流被截断
 		t.partialWrite.Store(true)
-	} else if err == nil && n < len(b) { // 契约违背的短写：同样截断，且必须报错
+	}
+	if err == nil && n < len(b) { // 契约违背的短写：同样截断，且必须报错
 		t.partialWrite.Store(true)
 		err = io.ErrShortWrite
 	}
@@ -799,7 +800,7 @@ func (p *pools) clean() {
 	if n == 0 {
 		return
 	}
-	p.cp.connNum.Add(-n)
+	p.cp.releaseCount(nil, n)
 	for _, ic := range idle {
 		ic.vc.Close()
 	}
@@ -1169,14 +1170,16 @@ func (p *Pool) sweepAll(now time.Time, health bool) {
 	}
 }
 
+// checkAndIncConnNum 申请一个全局连接配额。
+// max <= 0 表示不限总量，只做累加。
 func (p *Pool) checkAndIncConnNum(max int) error {
-	if max <= 0 {
-		p.connNum.Add(1)
-		return nil
-	}
 	for {
 		cur := p.connNum.Load()
-		if int(cur) >= max {
+		if cur < 0 {
+			p.connNum.CompareAndSwap(cur, 0)
+			continue
+		}
+		if max > 0 && cur >= int64(max) {
 			return ErrConnPoolMax
 		}
 		if p.connNum.CompareAndSwap(cur, cur+1) {
@@ -1186,7 +1189,7 @@ func (p *Pool) checkAndIncConnNum(max int) error {
 }
 
 func (p *Pool) releaseCount(ps *pools, n int64) {
-	if n == 0 {
+	if n <= 0 {
 		return
 	}
 	for {
@@ -1883,18 +1886,18 @@ func (p *Pool) putFull(conn net.Conn, addr net.Addr, timeout time.Duration, bs i
 		return err
 	}
 	if err := vc.CheckBlocking(); !reusablePut(vc, err) {
-		p.connNum.Add(-1) // 回滚刚借的配额：连接没有入池
+		p.releaseCount(nil, 1) // 回滚刚借的配额：连接没有入池
 		return err
 	}
 
 	raw, pending, err := vc.RawConnFull()
 	if err != nil {
-		p.connNum.Add(-1)
+		p.releaseCount(nil, 1)
 		return err
 	}
 
 	if err = p.putIdle(addr, raw, pending, timeout, bs, 1); err != nil {
-		p.connNum.Add(-1)
+		p.releaseCount(nil, 1)
 		if errors.Is(err, errConnExists) {
 			return nil // 已在池中，fd 由池持有，不要关
 		}
@@ -1967,6 +1970,9 @@ func (p *Pool) Close() error {
 }
 
 func (p *Pool) Num() int {
+	if p.closed.Load() {
+		return 0
+	}
 	if n := p.connNum.Load(); n > 0 {
 		return int(n)
 	}

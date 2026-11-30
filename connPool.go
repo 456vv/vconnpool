@@ -544,7 +544,7 @@ func unverifiedUsable(vc *vconn.Conn) bool {
 
 func reusableIdle(vc *vconn.Conn, err error) bool {
 	switch st := vconn.StatusOf(err); st.Class() {
-	case vconn.StatusAlive, vconn.StatusDataPending:
+	case vconn.StatusAlive, vconn.StatusDataPending, vconn.StatusDataInitial:
 		return true
 	case vconn.StatusUnverified:
 		return unverifiedUsable(vc)

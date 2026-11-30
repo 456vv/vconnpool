@@ -127,9 +127,12 @@ func (t *connSingle) Write(b []byte) (int, error) {
 	n, err := vc.Write(b)
 	if err != nil {
 		t.errDiscard(err)
-		if len(b) != n {
-			t.partialWrite.Store(true)
-		}
+	}
+	if n > 0 && n < len(b) { // 真的写出半截：流被截断
+		t.partialWrite.Store(true)
+	} else if err == nil && n < len(b) { // 契约违背的短写：同样截断，且必须报错
+		t.partialWrite.Store(true)
+		err = io.ErrShortWrite
 	}
 	return n, err
 }

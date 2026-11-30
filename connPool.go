@@ -521,20 +521,10 @@ func wakeLocked(ws []*waiter, st WaitStatus) {
 	}
 }
 
-func (p *pools) notifyAllLocked() {
-	p.finishWaitersLocked(false)
-}
-
-// wakeAllLocked 只给 clean 用。
-// 非关闭时不再把「条件已成立」报成 WaitAborted；关闭才全部 WaitPoolClosed。
-func (p *pools) wakeAllLocked(abort bool) {
-	p.finishWaitersLocked(abort)
-}
-
 func (p *pools) connTotalCountAdd(n int64) {
 	p.connTotalCountClamp(n)
 	p.mu.Lock()
-	p.notifyAllLocked()
+	p.finishWaitersLocked()
 	p.mu.Unlock()
 }
 
@@ -632,7 +622,7 @@ func (p *pools) put(conn net.Conn, pending []byte, timeout time.Duration, bs int
 	p.pushLocked(ic)
 	p.present[conn] = struct{}{}
 	p.connTotalCountClamp(countDelta)
-	p.notifyAllLocked()
+	p.finishWaitersLocked()
 	return nil
 }
 
@@ -650,7 +640,7 @@ func (p *pools) get() (net.Conn, []byte, time.Duration, int, error) {
 		ic := p.popLocked()
 		if ic != nil {
 			delete(p.present, ic.conn)
-			p.notifyAllLocked()
+			p.finishWaitersLocked()
 		}
 		p.mu.Unlock()
 
@@ -748,7 +738,7 @@ func (p *pools) restoreIdle(ic *idleConn, seq uint64) (ok bool, closeConn bool) 
 	}
 	p.pushLocked(ic)
 	p.present[ic.conn] = struct{}{}
-	p.notifyAllLocked()
+	p.finishWaitersLocked()
 	return true, false
 }
 
@@ -783,7 +773,7 @@ func (p *pools) sweepExpired(now time.Time) {
 		p.idle, p.head = nil, 0
 	}
 	p.recomputeMinLocked()
-	p.notifyAllLocked()
+	p.finishWaitersLocked()
 	p.mu.Unlock()
 
 	for _, ic := range dead {
@@ -800,7 +790,7 @@ func (p *pools) clean() {
 	p.cleanSeq++
 	n := int64(len(idle))
 	p.connTotalCountClamp(-n)
-	p.wakeAllLocked(p.cp.closed.Load())
+	p.finishWaitersLocked()
 	p.mu.Unlock()
 
 	if n == 0 {
@@ -898,7 +888,7 @@ func (p *pools) trimIdle(maxIdle int) {
 		delete(p.present, ic.conn)
 	}
 	p.recomputeMinLocked()
-	p.notifyAllLocked()
+	p.finishWaitersLocked()
 	p.mu.Unlock()
 
 	for _, ic := range dead {
@@ -1336,8 +1326,8 @@ func (p *pools) evalLocked(k waitKey) (WaitStatus, bool) {
 
 // finishWaitersLocked 的调用方必须持有 ps.mu。
 // 关闭时全部 WaitPoolClosed；否则只结束「已成立」或「已不可能」的等待。
-func (p *pools) finishWaitersLocked(abort bool) {
-	if abort || p.cp.closed.Load() {
+func (p *pools) finishWaitersLocked() {
+	if p.cp.closed.Load() {
 		for _, ws := range p.wait {
 			wakeLocked(ws, WaitPoolClosed)
 		}
@@ -1371,7 +1361,7 @@ func (p *pools) finishWaitersLocked(abort bool) {
 // recheckWaiters 在 SetConfig 替换快照之后调用。调用方不得持有 Pool.mu 或 ps.mu。
 func (p *pools) recheckWaiters() {
 	p.mu.Lock()
-	p.finishWaitersLocked(false)
+	p.finishWaitersLocked()
 	drop := p.emptyLocked()
 	p.mu.Unlock()
 	if drop {
